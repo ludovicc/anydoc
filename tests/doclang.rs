@@ -71,6 +71,33 @@ fn two_column_pdf_reads_columns_in_order() {
 }
 
 #[test]
+fn two_column_pdf_with_mid_page_banner_reads_in_band_order() {
+    let bytes = two_column_banner_pdf();
+    let dclx = anydoc::to_doclang_bytes(&bytes, anydoc::Format::Pdf, None).unwrap();
+    let xml = document_xml(&unzip(&dclx));
+    assert_well_formed(&xml);
+
+    // Band 1 reads left column then right column; the full-width banner is a
+    // separator emitted at its own position; band 2 repeats left-then-right.
+    let header = xml.find("Doc Header").unwrap();
+    let alpha = xml.find("Alpha left top").unwrap();
+    let beta = xml.find("Beta right top").unwrap();
+    let banner = xml.find("Section Break Banner").unwrap();
+    let gamma = xml.find("Gamma left bottom").unwrap();
+    let delta = xml.find("Delta right bottom").unwrap();
+    let footer = xml.find("Doc Footer").unwrap();
+    assert!(
+        header < alpha
+            && alpha < beta
+            && beta < banner
+            && banner < gamma
+            && gamma < delta
+            && delta < footer,
+        "bad band order: {header} {alpha} {beta} {banner} {gamma} {delta} {footer}"
+    );
+}
+
+#[test]
 fn scanned_pdf_exports_pages_as_pictures() {
     let bytes = std::fs::read(fixture_root().join("pdf/handmade-scanned.pdf")).unwrap();
     // The Markdown path refuses this fixture with NeedsOcr; DocLang must not.
@@ -285,6 +312,75 @@ fn two_column_pdf() -> Vec<u8> {
         Operation::new("l", vec![300.into(), 650.into()]),
         Operation::new("S", vec![]),
     ]);
+    let content = Content { operations: ops };
+
+    let mut doc = Document::with_version("1.5");
+    let catalog_id = doc.new_object_id();
+    let pages_id = doc.new_object_id();
+    let regular = doc.new_object_id();
+    let contents_id = doc.new_object_id();
+    let page_id = doc.new_object_id();
+    doc.objects.insert(
+        catalog_id,
+        Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+    );
+    doc.objects.insert(
+        regular,
+        Object::Dictionary(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        ),
+    );
+    doc.objects.insert(
+        contents_id,
+        Object::Stream(Stream::new(dictionary! {}, content.encode().unwrap())),
+    );
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => contents_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => regular } },
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(
+            dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 },
+        ),
+    );
+    doc.trailer.set("Root", catalog_id);
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf).unwrap();
+    buf
+}
+
+/// A one-page PDF with two text columns and a full-width banner crossing the
+/// gutter in the middle of the column region. The banner must not break
+/// column detection, and it must be emitted between the two column bands.
+fn two_column_banner_pdf() -> Vec<u8> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    fn text(ops: &mut Vec<Operation>, x: i64, y: i64, s: &str) {
+        ops.extend([
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 10.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()]),
+            Operation::new("Tj", vec![Object::string_literal(s)]),
+            Operation::new("ET", vec![]),
+        ]);
+    }
+
+    let mut ops = Vec::new();
+    text(&mut ops, 60, 770, "Doc Header");
+    text(&mut ops, 60, 700, "Alpha left top");
+    text(&mut ops, 330, 700, "Beta right top");
+    text(&mut ops, 120, 620, "Section Break Banner Spanning Columns");
+    text(&mut ops, 60, 560, "Gamma left bottom");
+    text(&mut ops, 330, 560, "Delta right bottom");
+    text(&mut ops, 60, 450, "Doc Footer");
     let content = Content { operations: ops };
 
     let mut doc = Document::with_version("1.5");

@@ -176,8 +176,6 @@ pub(crate) fn link_rects(items: &[TextItem]) -> Vec<(BBox, String)> {
 #[derive(Debug, Clone, Copy)]
 struct VerticalSep {
     x: f32,
-    y0: f32,
-    y1: f32,
 }
 
 fn detect_vertical_rules(
@@ -186,6 +184,13 @@ fn detect_vertical_rules(
     initial_pieces: &[Piece],
 ) -> Vec<VerticalSep> {
     let mut v_seps: Vec<VerticalSep> = Vec::new();
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    for it in textish {
+        min_x = min_x.min(it.x);
+        max_x = max_x.max(it.x + it.width);
+    }
+    let content_w = max_x - min_x;
     for r in rules {
         if !r.vertical {
             continue;
@@ -231,10 +236,11 @@ fn detect_vertical_rules(
                     && mid_y <= r.hi
                     && it.x < r.pos - 5.0
                     && (it.x + it.width) > r.pos + 5.0
+                    && it.width <= 0.5 * content_w
             })
             .count();
         if crossing_count <= 1 {
-            v_seps.push(VerticalSep { x: r.pos, y0: r.lo, y1: r.hi });
+            v_seps.push(VerticalSep { x: r.pos });
         }
     }
     v_seps
@@ -254,6 +260,7 @@ fn detect_whitespace_gutters(textish: &[TextItem]) -> Vec<VerticalSep> {
     if total_w < 100.0 {
         return Vec::new();
     }
+    let content_w = total_w;
 
     let mut best_sep: Option<VerticalSep> = None;
     let mut best_score = 0.0f32;
@@ -296,15 +303,17 @@ fn detect_whitespace_gutters(textish: &[TextItem]) -> Vec<VerticalSep> {
                         let y0 = it.y;
                         let y1 = it.y + it.height;
                         let y_overlap = y0 < overlap_y1 && y1 > overlap_y0;
-                        y_overlap && it.x < min_right_x && (it.x + it.width) > max_left_x
+                        y_overlap
+                            && it.x < min_right_x
+                            && (it.x + it.width) > max_left_x
+                            && it.width <= 0.5 * content_w
                     });
                     if !crossing {
                         let split_x = (max_left_x + min_right_x) * 0.5;
                         let score = (overlap_y1 - overlap_y0) * gap_w.min(50.0);
                         if score > best_score {
                             best_score = score;
-                            best_sep =
-                                Some(VerticalSep { x: split_x, y0: overlap_y0, y1: overlap_y1 });
+                            best_sep = Some(VerticalSep { x: split_x });
                         }
                     }
                 }
@@ -410,133 +419,351 @@ pub(crate) fn layout(
         let mut pieces = initial_pieces;
         let mut text_pieces = layout_text_stream(textish, roles, tagged, hints, median);
         pieces.append(&mut text_pieces);
-        pieces.sort_by(|a, b| {
-            let (a, b) = (a.bbox(), b.bbox());
-            b.y1.partial_cmp(&a.y1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
-        });
+        sort_pieces(&mut pieces);
         return pieces;
     }
 
-    let sep = v_seps[0];
-    let sep_y0 = sep.y0;
-    let sep_y1 = sep.y1;
+    banded_layout(textish, initial_pieces, v_seps[0].x, roles, tagged, hints, median)
+}
 
+/// Tolerance around the column gutter when deciding whether a box crosses it.
+const GUTTER_TOL: f32 = 5.0;
+
+/// A full-width element separating columnar bands: a text line crossing the
+/// gutter, or a non-text piece (table, picture, field) spanning it.
+enum WideUnit {
+    Text { y0: f32, y1: f32, items: Vec<TextItem> },
+    Piece { y0: f32, y1: f32, piece: Piece },
+}
+
+impl WideUnit {
+    fn center_y(&self) -> f32 {
+        match self {
+            WideUnit::Text { y0, y1, .. } | WideUnit::Piece { y0, y1, .. } => (y0 + y1) * 0.5,
+        }
+    }
+}
+
+/// True when a box spans the gutter or covers most of the text width —
+/// either way it reads as a full-width band separator, not column content.
+fn crosses_gutter(b: BBox, split_x: f32, content_w: f32) -> bool {
+    (b.x0 < split_x - GUTTER_TOL && b.x1 > split_x + GUTTER_TOL)
+        || (content_w > 0.0 && b.x1 - b.x0 > 0.75 * content_w)
+}
+
+/// Maximum horizontal gap, in points, between the left and right runs of a
+/// line for it to still count as one continuous full-width text. Column
+/// gutters are wider than a word space, so a two-column row keeps a clean
+/// gap at the gutter while a heading flowing across it does not.
+const WIDE_LINE_MAX_GAP: f32 = 6.0;
+
+/// True when a line reads as full-width content rather than a pair of
+/// column fragments sharing a baseline. `lines()` merges items on the same
+/// baseline across the gutter, so the line box alone always spans the page:
+/// the test looks at where the ink actually is.
+fn line_is_wide(line: &Line, split_x: f32, content_w: f32) -> bool {
+    let straddles = line
+        .items
+        .iter()
+        .any(|it| it.x < split_x - GUTTER_TOL && it.x + it.width > split_x + GUTTER_TOL);
+    if straddles {
+        return true;
+    }
+    let mut left_max = f32::MIN;
+    let mut right_min = f32::MAX;
+    let mut has_left = false;
+    let mut has_right = false;
+    for it in &line.items {
+        if it.x + it.width * 0.5 <= split_x {
+            has_left = true;
+            left_max = left_max.max(it.x + it.width);
+        } else {
+            has_right = true;
+            right_min = right_min.min(it.x);
+        }
+    }
+    has_left
+        && has_right
+        && right_min - left_max < WIDE_LINE_MAX_GAP
+        && line.bbox.x1 - line.bbox.x0 > 0.5 * content_w
+}
+
+fn sort_pieces(pieces: &mut [Piece]) {
+    pieces.sort_by(|a, b| {
+        let (a, b) = (a.bbox(), b.bbox());
+        b.y1.partial_cmp(&a.y1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+}
+
+fn flush_wide_text(
+    pending: &mut Vec<TextItem>,
+    out: &mut Vec<Piece>,
+    roles: &Roles,
+    tagged: bool,
+    hints: &crate::DoclangHints,
+    median: f32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut pieces = layout_text_stream(std::mem::take(pending), roles, tagged, hints, median);
+    sort_pieces(&mut pieces);
+    out.append(&mut pieces);
+}
+
+/// Emit one columnar band: when both sides of the gutter carry content the
+/// band reads left-then-right (right-then-left for RTL); otherwise it is a
+/// full-width section and keeps plain top-down order.
+#[allow(clippy::too_many_arguments)]
+fn emit_band(
+    items: Vec<TextItem>,
+    pieces: Vec<Piece>,
+    split_x: f32,
+    is_rtl: bool,
+    roles: &Roles,
+    tagged: bool,
+    hints: &crate::DoclangHints,
+    median: f32,
+    out: &mut Vec<Piece>,
+) {
+    if items.is_empty() && pieces.is_empty() {
+        return;
+    }
+
+    let side_of = |x0: f32, x1: f32| -> usize {
+        if x1 <= split_x + GUTTER_TOL {
+            0
+        } else if x0 >= split_x - GUTTER_TOL {
+            1
+        } else {
+            usize::from((x0 + x1) * 0.5 > split_x)
+        }
+    };
+
+    let mut sides: [Vec<TextItem>; 2] = [Vec::new(), Vec::new()];
+    let mut side_pieces: [Vec<Piece>; 2] = [Vec::new(), Vec::new()];
+    for it in items {
+        sides[side_of(it.x, it.x + it.width)].push(it);
+    }
+    for piece in pieces {
+        let b = piece.bbox();
+        side_pieces[side_of(b.x0, b.x1)].push(piece);
+    }
+
+    let has_left = !sides[0].is_empty() || !side_pieces[0].is_empty();
+    let has_right = !sides[1].is_empty() || !side_pieces[1].is_empty();
+    let two_sided = has_left && has_right;
+
+    if !two_sided {
+        let mut all_items = std::mem::take(&mut sides[0]);
+        all_items.append(&mut sides[1]);
+        let mut all = layout_text_stream(all_items, roles, tagged, hints, median);
+        all.append(&mut side_pieces[0]);
+        all.append(&mut side_pieces[1]);
+        sort_pieces(&mut all);
+        out.append(&mut all);
+        return;
+    }
+
+    let mut streams: [Vec<Piece>; 2] = [Vec::new(), Vec::new()];
+    for side in 0..2 {
+        let mut stream =
+            layout_text_stream(std::mem::take(&mut sides[side]), roles, tagged, hints, median);
+        stream.append(&mut side_pieces[side]);
+        sort_pieces(&mut stream);
+        streams[side] = stream;
+    }
+    if is_rtl {
+        out.append(&mut streams[1]);
+        out.append(&mut streams[0]);
+    } else {
+        out.append(&mut streams[0]);
+        out.append(&mut streams[1]);
+    }
+}
+
+/// Lay out a page that has a vertical column gutter.
+///
+/// The page is split into three vertical zones: above and below the region
+/// where both columns carry content (single-stream, top-down) and the column
+/// region itself. Inside the column region, full-width lines and pieces act
+/// as band separators emitted at their true vertical position; each gap
+/// between separators is a band that is split left/right only when it
+/// actually carries content on both sides of the gutter.
+#[allow(clippy::too_many_arguments)]
+fn banded_layout(
+    textish: Vec<TextItem>,
+    initial_pieces: Vec<Piece>,
+    split_x: f32,
+    roles: &Roles,
+    tagged: bool,
+    hints: &crate::DoclangHints,
+    median: f32,
+) -> Vec<Piece> {
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    for it in &textish {
+        min_x = min_x.min(it.x);
+        max_x = max_x.max(it.x + it.width);
+    }
+    let content_w = max_x - min_x;
+
+    // Group into lines once, flag the full-width ones, and measure the
+    // vertical overlap of the two column sides from the columnar lines.
+    let page_lines = lines(textish);
+    let classified: Vec<(bool, Line)> = page_lines
+        .into_iter()
+        .map(|line| (line_is_wide(&line, split_x, content_w), line))
+        .collect();
+
+    let mut left_lo = f32::MAX;
+    let mut left_hi = f32::MIN;
+    let mut right_lo = f32::MAX;
+    let mut right_hi = f32::MIN;
+    for (wide, line) in &classified {
+        if *wide {
+            continue;
+        }
+        for it in &line.items {
+            let (lo, hi) = if it.x + it.width * 0.5 <= split_x {
+                (&mut left_lo, &mut left_hi)
+            } else {
+                (&mut right_lo, &mut right_hi)
+            };
+            *lo = lo.min(it.y);
+            *hi = hi.max(it.y + it.height);
+        }
+    }
+    // The column region is where both sides vertically overlap.
+    let col_y0 = left_lo.max(right_lo);
+    let col_y1 = left_hi.min(right_hi);
+
+    let mut units: Vec<WideUnit> = Vec::new();
+    let mut band_items: Vec<TextItem> = Vec::new();
     let mut top_items: Vec<TextItem> = Vec::new();
     let mut bottom_items: Vec<TextItem> = Vec::new();
-    let mut left_items: Vec<TextItem> = Vec::new();
-    let mut right_items: Vec<TextItem> = Vec::new();
 
-    for it in textish {
-        let mid_y = it.y + it.height * 0.5;
-        if mid_y > sep_y1 + 2.0 {
-            top_items.push(it);
-        } else if mid_y < sep_y0 - 2.0 {
-            bottom_items.push(it);
-        } else if (it.x + it.width) <= sep.x + 5.0 {
-            left_items.push(it);
-        } else if it.x >= sep.x - 5.0 {
-            right_items.push(it);
-        } else if mid_y > (sep_y0 + sep_y1) * 0.5 {
-            top_items.push(it);
+    let columnar = col_y1 > col_y0;
+    let zone_of = |y0: f32, y1: f32| -> u8 {
+        if !columnar {
+            return 1;
+        }
+        let mid = (y0 + y1) * 0.5;
+        if mid > col_y1 {
+            0
+        } else if mid < col_y0 {
+            2
         } else {
-            bottom_items.push(it);
+            1
+        }
+    };
+
+    for (wide, line) in classified {
+        match (zone_of(line.bbox.y0, line.bbox.y1), wide) {
+            (0, _) => top_items.extend(line.items),
+            (2, _) => bottom_items.extend(line.items),
+            (1, true) => {
+                units.push(WideUnit::Text { y0: line.bbox.y0, y1: line.bbox.y1, items: line.items })
+            }
+            (1, false) => band_items.extend(line.items),
+            _ => unreachable!(),
         }
     }
 
     let mut top_pieces: Vec<Piece> = Vec::new();
     let mut bottom_pieces: Vec<Piece> = Vec::new();
-    let mut left_pieces: Vec<Piece> = Vec::new();
-    let mut right_pieces: Vec<Piece> = Vec::new();
-
-    for p in initial_pieces {
-        let b = p.bbox();
-        let mid_y = (b.y0 + b.y1) * 0.5;
-        if mid_y > sep_y1 + 2.0 {
-            top_pieces.push(p);
-        } else if mid_y < sep_y0 - 2.0 {
-            bottom_pieces.push(p);
-        } else if b.x1 <= sep.x + 5.0 {
-            left_pieces.push(p);
-        } else if b.x0 >= sep.x - 5.0 {
-            right_pieces.push(p);
-        } else if mid_y > (sep_y0 + sep_y1) * 0.5 {
-            top_pieces.push(p);
-        } else {
-            bottom_pieces.push(p);
+    let mut pending_pieces: Vec<(f32, Piece)> = Vec::new();
+    for piece in initial_pieces {
+        let b = piece.bbox();
+        match (zone_of(b.y0, b.y1), crosses_gutter(b, split_x, content_w)) {
+            (0, _) => top_pieces.push(piece),
+            (2, _) => bottom_pieces.push(piece),
+            (1, true) => units.push(WideUnit::Piece { y0: b.y0, y1: b.y1, piece }),
+            (1, false) => pending_pieces.push(((b.y0 + b.y1) * 0.5, piece)),
+            _ => unreachable!(),
         }
     }
 
-    let mut top_out = layout_text_stream(top_items, roles, tagged, hints, median);
-    top_out.append(&mut top_pieces);
-    top_out.sort_by(|a, b| {
-        let (a, b) = (a.bbox(), b.bbox());
-        b.y1.partial_cmp(&a.y1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    // PDF y grows upward: sort separators top-down.
+    units.sort_by(|a, b| {
+        b.center_y().partial_cmp(&a.center_y()).unwrap_or(std::cmp::Ordering::Equal)
     });
+    let centers: Vec<f32> = units.iter().map(WideUnit::center_y).collect();
+    let band_index =
+        |mid_y: f32| -> usize { centers.iter().position(|&c| mid_y > c).unwrap_or(centers.len()) };
 
-    let mut left_out = layout_text_stream(left_items, roles, tagged, hints, median);
-    left_out.append(&mut left_pieces);
-    left_out.sort_by(|a, b| {
-        let (a, b) = (a.bbox(), b.bbox());
-        b.y1.partial_cmp(&a.y1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let mut right_out = layout_text_stream(right_items, roles, tagged, hints, median);
-    right_out.append(&mut right_pieces);
-    right_out.sort_by(|a, b| {
-        let (a, b) = (a.bbox(), b.bbox());
-        b.y1.partial_cmp(&a.y1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let mut bottom_out = layout_text_stream(bottom_items, roles, tagged, hints, median);
-    bottom_out.append(&mut bottom_pieces);
-    bottom_out.sort_by(|a, b| {
-        let (a, b) = (a.bbox(), b.bbox());
-        b.y1.partial_cmp(&a.y1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    let mut bands: Vec<(Vec<TextItem>, Vec<Piece>)> =
+        (0..=units.len()).map(|_| (Vec::new(), Vec::new())).collect();
+    for it in band_items {
+        let mid_y = it.y + it.height * 0.5;
+        bands[band_index(mid_y)].0.push(it);
+    }
+    for (mid_y, piece) in pending_pieces {
+        bands[band_index(mid_y)].1.push(piece);
+    }
 
     let is_rtl = {
         let mut rtl = 0;
         let mut ltr = 0;
-        for p in left_out.iter().chain(right_out.iter()) {
-            if let Piece::Text(b) = p {
-                for it in &b.items {
-                    for ch in it.text.chars() {
-                        if ('\u{0600}'..='\u{06FF}').contains(&ch)
-                            || ('\u{0590}'..='\u{05FF}').contains(&ch)
-                        {
-                            rtl += 1;
-                        } else if ch.is_alphabetic() {
-                            ltr += 1;
-                        }
-                    }
+        for it in bands.iter().flat_map(|(items, _)| items) {
+            for ch in it.text.chars() {
+                if ('\u{0600}'..='\u{06FF}').contains(&ch)
+                    || ('\u{0590}'..='\u{05FF}').contains(&ch)
+                {
+                    rtl += 1;
+                } else if ch.is_alphabetic() {
+                    ltr += 1;
                 }
             }
         }
         rtl > ltr
     };
 
-    let mut final_pieces = Vec::new();
-    final_pieces.extend(top_out);
-    if is_rtl {
-        final_pieces.extend(right_out);
-        final_pieces.extend(left_out);
-    } else {
-        final_pieces.extend(left_out);
-        final_pieces.extend(right_out);
-    }
-    final_pieces.extend(bottom_out);
+    let mut out: Vec<Piece> = Vec::new();
 
-    final_pieces
+    // Above the column region: plain top-down stream.
+    let mut top_out = layout_text_stream(top_items, roles, tagged, hints, median);
+    top_out.append(&mut top_pieces);
+    sort_pieces(&mut top_out);
+    out.append(&mut top_out);
+
+    // Column region: bands separated by full-width units.
+    let mut middle: Vec<Piece> = Vec::new();
+    let mut pending_text: Vec<TextItem> = Vec::new();
+    let band_empty = |band: &(Vec<TextItem>, Vec<Piece>)| band.0.is_empty() && band.1.is_empty();
+
+    for (i, unit) in units.into_iter().enumerate() {
+        if !band_empty(&bands[i]) {
+            flush_wide_text(&mut pending_text, &mut middle, roles, tagged, hints, median);
+            let (items, pieces) = std::mem::take(&mut bands[i]);
+            emit_band(items, pieces, split_x, is_rtl, roles, tagged, hints, median, &mut middle);
+        }
+        match unit {
+            WideUnit::Text { items, .. } => pending_text.extend(items),
+            WideUnit::Piece { piece, .. } => {
+                flush_wide_text(&mut pending_text, &mut middle, roles, tagged, hints, median);
+                middle.push(piece);
+            }
+        }
+    }
+    let last_band = bands.len() - 1;
+    if !band_empty(&bands[last_band]) {
+        flush_wide_text(&mut pending_text, &mut middle, roles, tagged, hints, median);
+        let (items, pieces) = std::mem::take(&mut bands[last_band]);
+        emit_band(items, pieces, split_x, is_rtl, roles, tagged, hints, median, &mut middle);
+    }
+    flush_wide_text(&mut pending_text, &mut middle, roles, tagged, hints, median);
+    out.append(&mut middle);
+
+    // Below the column region: plain top-down stream.
+    let mut bottom_out = layout_text_stream(bottom_items, roles, tagged, hints, median);
+    bottom_out.append(&mut bottom_pieces);
+    sort_pieces(&mut bottom_out);
+    out.append(&mut bottom_out);
+
+    out
 }
 
 /// Group items into lines by baseline proximity, each line sorted
